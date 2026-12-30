@@ -588,15 +588,78 @@ public enum LocalCredentials {
         return token
     }
 
-    // MARK: OpenCode (~/.local/share/opencode/auth.json written by the opencode CLI)
+    // MARK: OpenCode (~/.local/share/opencode/auth.json or opencode.db)
 
-    /// The opencode CLI stores provider API keys in the clear, keyed by
-    /// provider slug. `opencode-go` is the coding plan QuotaBar tracks.
+    /// The sign-in the opencode CLI keeps for QuotaBar's OpenCode Go card.
+    public struct OpenCodeGoSignIn: Sendable, Equatable {
+        public let accessToken: String
+        public let expiresAt: Date?
+
+        /// Treat a token within a minute of expiry as due, so a fetch does not
+        /// go out with a token that expires mid-request.
+        public func isExpired(now: Date = .now) -> Bool {
+            expiresAt.map { $0 <= now.addingTimeInterval(60) } ?? false
+        }
+    }
+
+    /// The opencode CLI used to store provider API keys in auth.json, keyed by
+    /// provider slug. Newer versions keep the OAuth sign-in in opencode.db.
     public static func openCodeGoKey() -> String? {
-        readOpenCodeKey("opencode-go")
+        openCodeGoSignIn()?.accessToken
+    }
+
+    public static func openCodeGoSignIn() -> OpenCodeGoSignIn? {
+        openCodeGoSignIn(home: home)
+    }
+
+    static func openCodeGoSignIn(home: URL) -> OpenCodeGoSignIn? {
+        if let key = readOpenCodeKey("opencode-go", home: home) {
+            return OpenCodeGoSignIn(accessToken: key, expiresAt: nil)
+        }
+        let database = home.appendingPathComponent(".local/share/opencode/opencode.db")
+        // Non-immutable: a live CLI writes to the WAL beside the database.
+        let rows = SQLiteRead.rows(
+            inFile: database.path,
+            query: """
+                SELECT value FROM credential
+                WHERE active = 1 AND integration_id IN ('opencode-go', 'opencode')
+                ORDER BY CASE integration_id WHEN 'opencode-go' THEN 0 ELSE 1 END,
+                         time_updated DESC
+                LIMIT 8
+                """,
+            immutable: false)
+        for row in rows {
+            guard let raw = row.first ?? nil,
+                  let data = raw.data(using: .utf8),
+                  let signIn = parseOpenCodeCredential(data)
+            else { continue }
+            return signIn
+        }
+        return nil
+    }
+
+    /// Reads the token out of one `credential.value` JSON blob. `expires` is
+    /// epoch milliseconds as the CLI writes it; `key` covers API-key rows
+    /// older versions stored in the same table.
+    static func parseOpenCodeCredential(_ data: Data) -> OpenCodeGoSignIn? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let token = (root["access"] as? String) ?? (root["key"] as? String)
+        guard let token, !token.isEmpty else { return nil }
+        var expiresAt: Date?
+        if let raw = root["expires"] as? NSNumber, raw.doubleValue > 0 {
+            let value = raw.doubleValue
+            expiresAt = Date(timeIntervalSince1970: value > 1_000_000_000_000 ? value / 1000 : value)
+        }
+        return OpenCodeGoSignIn(accessToken: token, expiresAt: expiresAt)
     }
 
     static func readOpenCodeKey(_ slug: String) -> String? {
+        readOpenCodeKey(slug, home: home)
+    }
+
+    static func readOpenCodeKey(_ slug: String, home: URL) -> String? {
         let candidates = [
             home.appendingPathComponent(".local/share/opencode/auth.json"),
             home.appendingPathComponent(".config/opencode/auth.json"),

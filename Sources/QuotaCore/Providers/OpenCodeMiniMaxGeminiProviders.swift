@@ -6,11 +6,12 @@ public struct OpenCodeGoProvider: QuotaProvider {
     public let id = ProviderID.opencodeGo
 
     public func isConfigured(config: ConfigStore) -> Bool {
-        config.credential(for: .opencodeGo) != nil || LocalCredentials.openCodeGoKey() != nil
+        config.credential(for: .opencodeGo) != nil || LocalCredentials.openCodeGoSignIn() != nil
     }
 
     public func fetch(config: ConfigStore) async throws -> UsageSnapshot {
         var headers = ["Accept": "application/json", "User-Agent": "QuotaBar"]
+        var usesLocalSignIn = false
         if let raw = config.credential(for: .opencodeGo) {
             // A pasted credential may be a full Cookie header or a bare token.
             if raw.lowercased().contains("cookie") || raw.contains("=") {
@@ -18,14 +19,27 @@ public struct OpenCodeGoProvider: QuotaProvider {
             } else {
                 headers["Authorization"] = "Bearer \(raw)"
             }
-        } else if let key = LocalCredentials.openCodeGoKey() {
-            headers["Authorization"] = "Bearer \(key)"
+        } else if let signIn = LocalCredentials.openCodeGoSignIn() {
+            if signIn.isExpired() {
+                throw ProviderError.sessionExpired(Self.expiredHint)
+            }
+            headers["Authorization"] = "Bearer \(signIn.accessToken)"
+            usesLocalSignIn = true
         } else {
             throw ProviderError.notConfigured(hint: ProviderID.opencodeGo.setupHint)
         }
         let url = URL(string: "https://opencode.ai/zen/go/v1/usage")!
-        let response = try await HTTP.get(url, headers: headers).requireOK()
-        return try Self.parse(response.data)
+        let response = try await HTTP.get(url, headers: headers)
+        if usesLocalSignIn, response.status == 401 || response.status == 403 {
+            throw ProviderError.sessionExpired(Self.expiredHint)
+        }
+        return try Self.parse(response.requireOK().data)
+    }
+
+    static var expiredHint: String {
+        L10n.t(
+            "OpenCode CLI's sign-in has run out. Run `opencode` once to renew it, or sign in again.",
+            "OpenCode CLI 的登录已过期。运行一次 `opencode` 即可续期，或重新登录。")
     }
 
     /// Pure parse step. The live response nests the windows under a top-level
@@ -59,7 +73,13 @@ public struct OpenCodeGoProvider: QuotaProvider {
         }
 
         var windows: [UsageWindow] = []
-        if let rolling = window(["rolling", "rollingUsage", "rolling_usage"], title: L10n.t("Rolling window", "滚动窗口")) {
+        // The rolling window is the five-hour limit. Its length drives the
+        // short-horizon meter and the "5h + 7d remaining" menu-bar strip.
+        if let rolling = window(
+            ["rolling", "rollingUsage", "rolling_usage"],
+            title: L10n.t("Rolling window", "滚动窗口"),
+            seconds: 18_000)
+        {
             windows.append(rolling)
         }
         if let weekly = window(

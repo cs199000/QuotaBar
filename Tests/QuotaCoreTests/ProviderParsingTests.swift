@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import QuotaCore
 @testable import QuotaModel
@@ -434,6 +435,76 @@ final class OpenCodeKeyTests: XCTestCase {
     func testMissingSlugYieldsNoKey() throws {
         XCTAssertNil(try parse(#"{"other":{"key":"x"}}"#, slug: "opencode-go"))
     }
+
+    private func writeCredential(
+        _ value: String,
+        integration: String = "opencode",
+        active: Int = 1,
+        updated: Int = 1
+    ) throws {
+        let folder = root.appendingPathComponent(".local/share/opencode")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appendingPathComponent("opencode.db").path
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS credential (
+              id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL,
+              value TEXT NOT NULL, connector_id TEXT, method_id TEXT,
+              active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            """, nil, nil, nil), SQLITE_OK)
+        let escaped = value.replacingOccurrences(of: "'", with: "''")
+        let id = UUID().uuidString
+        XCTAssertEqual(sqlite3_exec(db, """
+            INSERT INTO credential
+            (id, integration_id, label, value, active, time_created, time_updated)
+            VALUES ('\(id)', '\(integration)', 'Personal', '\(escaped)', \(active), \(updated), \(updated));
+            """, nil, nil, nil), SQLITE_OK)
+    }
+
+    func testReadsOAuthTokenFromOpenCodeDatabase() throws {
+        try writeCredential(#"{"type":"oauth","refresh":"rt-test","access":"st-db-token","expires":1801234025625}"#)
+
+        let signIn = LocalCredentials.openCodeGoSignIn(home: root)
+
+        XCTAssertEqual(signIn?.accessToken, "st-db-token")
+        XCTAssertEqual(signIn?.expiresAt, Date(timeIntervalSince1970: 1_801_234_025.625))
+        XCTAssertEqual(signIn?.isExpired(now: Date(timeIntervalSince1970: 1_798_643_400)), false)
+        XCTAssertEqual(signIn?.isExpired(now: Date(timeIntervalSince1970: 1_801_234_000)), true)
+    }
+
+    func testAuthJSONStillTakesPriorityOverDatabase() throws {
+        let folder = root.appendingPathComponent(".local/share/opencode")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try #"{"opencode-go":{"type":"api","key":"sk-auth-json"}}"#
+            .write(to: folder.appendingPathComponent("auth.json"), atomically: true, encoding: .utf8)
+        try writeCredential(#"{"type":"oauth","access":"st-db-token","expires":1801234025625}"#)
+
+        let signIn = LocalCredentials.openCodeGoSignIn(home: root)
+
+        XCTAssertEqual(signIn?.accessToken, "sk-auth-json")
+        XCTAssertNil(signIn?.expiresAt)
+    }
+
+    func testInactiveOpenCodeCredentialIsIgnored() throws {
+        try writeCredential(#"{"type":"oauth","access":"st-old-token"}"#, active: 0)
+
+        XCTAssertNil(LocalCredentials.openCodeGoSignIn(home: root))
+    }
+
+    func testOpenCodeGoIntegrationSlugAlsoWorks() throws {
+        try writeCredential(#"{"type":"api","key":"sk-db-key"}"#, integration: "opencode-go")
+
+        XCTAssertEqual(LocalCredentials.openCodeGoSignIn(home: root)?.accessToken, "sk-db-key")
+    }
+
+    func testMissingOrMalformedOpenCodeDatabaseYieldsNoSignIn() throws {
+        XCTAssertNil(LocalCredentials.openCodeGoSignIn(home: root))
+        XCTAssertNil(LocalCredentials.parseOpenCodeCredential(Data("not-json".utf8)))
+        XCTAssertNil(LocalCredentials.parseOpenCodeCredential(Data(#"{"type":"oauth"}"#.utf8)))
+    }
 }
 
 final class OpenCodeGoParsingTests: XCTestCase {
@@ -459,6 +530,17 @@ final class OpenCodeGoParsingTests: XCTestCase {
     func testParsesISOResetTimestamps() throws {
         let snapshot = try OpenCodeGoProvider.parse(Data(response.utf8))
         XCTAssertEqual(snapshot.windows[2].resetsAt, Dates.parseISO("2026-08-31T20:52:39.918Z"))
+    }
+
+    func testRollingWindowIsTheFiveHourHorizonForTheMenuBar() throws {
+        let snapshot = try OpenCodeGoProvider.parse(Data(response.utf8))
+        XCTAssertEqual(snapshot.windows.map(\.windowSeconds), [18_000, 604_800, 2_592_000])
+        XCTAssertEqual(snapshot.windows[0].horizon, .short)
+        let now = try XCTUnwrap(Dates.parseISO("2026-08-26T22:00:27.918Z"))
+        let remaining = MenuBarRemaining(windows: snapshot.windows, now: now)
+        XCTAssertEqual(remaining.fiveHours.percent, "100%")
+        XCTAssertEqual(remaining.fiveHours.time, "4:10")
+        XCTAssertEqual(remaining.text, "100% 4:10  |  100% 4d2h")
     }
 
     func testZeroPercentIsAValueNotAbsence() throws {

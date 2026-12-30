@@ -25,6 +25,7 @@ enum SQLiteRead {
             return []
         }
         defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 200)
 
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return [] }
